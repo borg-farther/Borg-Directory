@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Sequence
 from urllib.parse import urljoin
 from urllib.request import urlopen
 
+from borg.core.atom_interference import classify_interference, load_atoms_in_cluster
 from borg.core.atom_policy import AtomDecision, classify_atom_policy
 from borg.core.atom_store import AtomStore
 from borg.core.collective_learning import compute_verified_tenant_count_from_outcomes, normalize_problem_signature
@@ -336,6 +337,37 @@ def ingest_atom_envelope(
             verified_tenant_count = computed_quorum
     if payload.get("scope") == "local":
         receipt = _quarantine(root, envelope, "local-scope atoms are not shareable")
+        rebuild_manifest(root)
+        raise ValueError(receipt.reason)
+
+    # S0/B7: before anything is written to atoms/, check whether this
+    # candidate contradicts an existing atom in the same problem-family
+    # cluster. Only acts on "conflicting" — a near-duplicate ("redundant")
+    # is deliberately NOT blocked here: two independent tenants submitting
+    # the same true fix is the strongest form of corroboration the registry
+    # has, not spam (see test_sync_skips_atoms_from_revoked_submitter_key,
+    # which relies on two independently-signed, identically-worded atoms
+    # both ingesting so key revocation can be tested downstream). Merging
+    # redundant atoms into one strengthened record instead of discarding
+    # either signal is real future work, not something this check can do
+    # safely without a merge/re-sign design of its own. See
+    # docs/20261210-0000_atom_interference_check/PRD.md.
+    task = payload.get("task") or {}
+    candidate_cluster_id = normalize_problem_signature(
+        task.get("type", "other"),
+        task.get("technology", []),
+        task.get("error_class", ""),
+        task.get("error_pattern", ""),
+    )
+    peer_atoms = load_atoms_in_cluster(root, normalize_problem_signature, candidate_cluster_id)
+    interference = classify_interference(payload, peer_atoms)
+    if interference.outcome == "conflicting" and interference.match is not None:
+        receipt = _quarantine(
+            root,
+            envelope,
+            f"conflicting with existing atom {interference.match.atom_id} "
+            f"(similarity={interference.match.similarity:.3f}); held for human review, not auto-merged",
+        )
         rebuild_manifest(root)
         raise ValueError(receipt.reason)
 
